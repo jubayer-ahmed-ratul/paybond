@@ -1,0 +1,204 @@
+// ─── Prisma Schema ────────────────────────────────────────
+// PayBond — money movement application
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Enums ────────────────────────────────────────────────
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum TransactionStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum TransactionType {
+  SEND
+  RECEIVE
+  REQUEST
+}
+
+enum MoneyRequestStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  CANCELLED
+}
+
+enum FreezeAction {
+  FROZEN
+  UNFROZEN
+}
+
+enum ScheduledTransferStatus {
+  SCHEDULED
+  PROCESSING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+// ─── Models ───────────────────────────────────────────────
+
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  password  String
+  firstName String
+  lastName  String
+  role      Role     @default(USER)
+  isFrozen  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  wallet        Wallet?
+  sentTransactions     Transaction[] @relation("SentTransactions")
+  receivedTransactions Transaction[] @relation("ReceivedTransactions")
+  sentRequests         MoneyRequest[] @relation("SentMoneyRequests")
+  receivedRequests     MoneyRequest[] @relation("ReceivedMoneyRequests")
+  createdSplitBills    SplitBill[]    @relation("CreatedSplitBills")
+  splitBillParticipations SplitBillParticipant[] @relation("SplitBillParticipations")
+  freezeAuditLogs      FreezeAuditLog[]
+  scheduledTransfersSent     ScheduledTransfer[] @relation("ScheduledSender")
+  scheduledTransfersReceived ScheduledTransfer[] @relation("ScheduledReceiver")
+
+  @@map("users")
+}
+
+model Wallet {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  balance   Decimal  @default(100000) @db.Decimal(18, 2)
+  currency  String   @default("BDT")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("wallets")
+}
+
+model Transaction {
+  id              String            @id @default(cuid())
+  senderId        String
+  receiverId      String
+  amount          Decimal           @db.Decimal(18, 2)
+  type            TransactionType
+  status          TransactionStatus @default(PENDING)
+  description     String?
+  idempotencyKey  String?           @unique
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  sender   User @relation("SentTransactions", fields: [senderId], references: [id])
+  receiver User @relation("ReceivedTransactions", fields: [receiverId], references: [id])
+
+  // Speeds up per-user history queries ordered by newest first
+  @@index([senderId, createdAt(sort: Desc)])
+  @@index([receiverId, createdAt(sort: Desc)])
+  @@map("transactions")
+}
+
+model MoneyRequest {
+  id          String             @id @default(cuid())
+  requesterId String
+  requesteeId String
+  amount      Decimal            @db.Decimal(18, 2)
+  status      MoneyRequestStatus @default(PENDING)
+  description String?
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  requester User @relation("SentMoneyRequests", fields: [requesterId], references: [id])
+  requestee User @relation("ReceivedMoneyRequests", fields: [requesteeId], references: [id])
+  splitBillParticipant SplitBillParticipant? @relation("SplitBillRequest")
+
+  @@map("money_requests")
+}
+
+model SplitBill {
+  id           String   @id @default(cuid())
+  creatorId    String
+  title        String
+  totalAmount  Decimal  @db.Decimal(18, 2)
+  shareAmount  Decimal  @db.Decimal(18, 2)   // per-person share (pre-calculated)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  creator      User                  @relation("CreatedSplitBills", fields: [creatorId], references: [id])
+  participants SplitBillParticipant[]
+
+  @@index([creatorId])
+  @@map("split_bills")
+}
+
+model SplitBillParticipant {
+  id           String  @id @default(cuid())
+  splitBillId  String
+  userId       String
+  // null for the creator — they owe nothing to themselves
+  moneyRequestId String? @unique
+
+  splitBill    SplitBill    @relation(fields: [splitBillId], references: [id], onDelete: Cascade)
+  user         User         @relation("SplitBillParticipations", fields: [userId], references: [id])
+  moneyRequest MoneyRequest? @relation("SplitBillRequest", fields: [moneyRequestId], references: [id])
+
+  @@unique([splitBillId, userId])   // no duplicate participants
+  @@index([userId])
+  @@map("split_bill_participants")
+}
+
+model ScheduledTransfer {
+  id          String                    @id @default(cuid())
+  senderId    String
+  receiverId  String
+  amount      Decimal                   @db.Decimal(18, 2)
+  description String?
+  scheduledAt DateTime                  // UTC timestamp when transfer should execute
+  status      ScheduledTransferStatus   @default(SCHEDULED)
+  failureReason String?                 // populated on FAILED
+  createdAt   DateTime                  @default(now())
+  updatedAt   DateTime                  @updatedAt
+
+  sender   User @relation("ScheduledSender",   fields: [senderId],   references: [id])
+  receiver User @relation("ScheduledReceiver", fields: [receiverId], references: [id])
+
+  // Poller query: find all SCHEDULED rows due for execution
+  @@index([status, scheduledAt])
+  // Per-user list queries
+  @@index([senderId, createdAt(sort: Desc)])
+  @@map("scheduled_transfers")
+}
+
+model FreezeAuditLog {
+  id          String   @id @default(cuid())
+  userId      String                   // account that was frozen/unfrozen
+  actorId     String                   // who performed the action (self or admin)
+  action      FreezeAction
+  reason      String?                  // optional note (admin can supply a reason)
+  createdAt   DateTime @default(now())
+
+  user  User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@map("freeze_audit_logs")
+}
+
+model HealthCheck {
+  id        Int      @id @default(autoincrement())
+  createdAt DateTime @default(now())
+
+  @@map("health_checks")
+}

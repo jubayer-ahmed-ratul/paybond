@@ -1,0 +1,3 @@
+-- AlterTable
+ALTER TABLE "wallets" ALTER COLUMN "balance" SET DEFAULT 100000,
+ALTER COLUMN "currency" SET DEFAULT 'BDT';
